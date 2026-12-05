@@ -8,6 +8,8 @@ from vk_api.keyboard import VkKeyboard, VkKeyboardColor
 from vk_api.utils import get_random_id
 
 import api_settings
+import api_settings_Alisa
+from Alisa_gpt import classify_question
 
 # ==========================================================
 # ПРИВЕТСТВИЕ
@@ -15,14 +17,13 @@ import api_settings
 WELCOME_TEXT = (
     "Здравствуйте! Я бот-помощник по трудовым правам студентов. "
     "Выберите интересующий вас вопрос или напишите свой запрос — "
-    "подскажу, что говорит ТК РФ по вашему вопросу ."
+    "подскажу, что говорит ТК РФ по вашему вопросу."
 )
 
-# Триггеры
 WELCOME_TRIGGERS = {"привет", "начать"}
 
 # ==========================================================
-# КЛЮЧЕВЫЕ СЛОВА И ОТВЕТЫ (заглушка. убрать после получения бд)
+# БАНК ВОПРОСОВ И ОТВЕТОВ
 # ==========================================================
 KEYWORDS = {
     "приём на работу": [
@@ -44,9 +45,7 @@ KEYWORDS = {
         "Гарантии и компенсации работающим студентам (учебные отпуска и др.) предоставляются, только если образование соответствующего уровня получается впервые (ч. 1 ст. 177 ТК РФ).",
     ],
 }
-# ==========================================================
-# КЛЮЧЕВЫЕ СЛОВА(заглушка. убрать после получения бд)
-# ==========================================================
+
 QUESTIONS = [
     ("приём на работу", "Приём на работу"),
     ("возраст", "Возраст"),
@@ -55,24 +54,6 @@ QUESTIONS = [
     ("сокращённое время", "Сокращённое время"),
     ("первое образование", "Первое образование"),
 ]
-
-
-def find_keywords(text: str) -> list[str]:
-    text_lower = text.lower()
-    return [word for word in KEYWORDS if word in text_lower]
-
-
-def build_keyword_keyboard(words: list[str]) -> str:
-    keyboard = VkKeyboard(one_time=True)
-    for i, word in enumerate(words):
-        keyboard.add_callback_button(
-            label=word,
-            color=VkKeyboardColor.PRIMARY,
-            payload={"type": "keyword", "value": word},
-        )
-        if i < len(words) - 1:
-            keyboard.add_line()
-    return keyboard.get_keyboard()
 
 
 def build_questions_keyboard() -> str:
@@ -84,19 +65,6 @@ def build_questions_keyboard() -> str:
             payload={"type": "keyword", "value": payload_word},
         )
         if i < len(QUESTIONS) - 1:
-            keyboard.add_line()
-    return keyboard.get_keyboard()
-
-
-def build_answers_keyboard(keyword: str, answers: list[str]) -> str:
-    keyboard = VkKeyboard(one_time=True)
-    for i, answer in enumerate(answers):
-        keyboard.add_callback_button(
-            label=f"Ответ {i + 1}",
-            color=VkKeyboardColor.PRIMARY,
-            payload={"type": "answer", "keyword": keyword, "index": i},
-        )
-        if i < len(answers) - 1:
             keyboard.add_line()
     return keyboard.get_keyboard()
 
@@ -113,10 +81,25 @@ def send_welcome(vk, user_id: int) -> None:
         traceback.print_exc()
 
 
+def get_bank_answer(keyword: str) -> str | None:
+    """Возвращает текст ответа из банка по ключу темы."""
+    answers = KEYWORDS.get(keyword, [])
+    if not answers:
+        return None
+    return "\n\n".join(answers)
+
+
 def main():
     token, group_id = api_settings.load_token_and_id()
     if token is None or group_id is None:
         return
+
+    api_key, folder_id = api_settings_Alisa.load_api_key_and_folder()
+    if api_key is None or folder_id is None:
+        print("ВНИМАНИЕ: ключи YandexGPT не загружены. "
+              "Бот сможет отвечать только по нажатию кнопок.")
+    else:
+        print("YandexGPT подключён. Бот будет анализировать текстовые вопросы.")
 
     try:
         vk_session = vk_api.VkApi(token=token, api_version="5.131")
@@ -153,17 +136,33 @@ def main():
                         greeted_users.add(user_id)
                         continue
 
+                    # Отправляем «печатает…», чтобы пользователь подождал
                     try:
-                        found = find_keywords(text)
+                        vk.messages.send(
+                            user_id=user_id,
+                            message="Анализирую ваш вопрос…",
+                            random_id=get_random_id(),
+                        )
                     except Exception:
                         traceback.print_exc()
-                        continue
 
-                    if not found:
+                    # ИИ определяет тему по свободному тексту
+                    matched_topic = None
+                    if api_key and folder_id:
+                        matched_topic = classify_question(
+                            api_key, folder_id, text, list(KEYWORDS.keys())
+                        )
+                    else:
+                        print("Пропуск ИИ: ключи не загружены.")
+
+                    if matched_topic is None:
                         try:
                             vk.messages.send(
                                 user_id=user_id,
-                                message="Я не нашёл знакомых ключевых слов. Выберите вопрос из списка:",
+                                message=(
+                                    "К сожалению, я не смог подобрать подходящую тему. "
+                                    "Выберите вопрос из списка:"
+                                ),
                                 keyboard=build_questions_keyboard(),
                                 random_id=get_random_id(),
                             )
@@ -171,11 +170,17 @@ def main():
                             traceback.print_exc()
                         continue
 
+                    answer_text = get_bank_answer(matched_topic)
+                    if answer_text is None:
+                        continue
+
+                    print(f"ИИ определил тему: {matched_topic}")
+
                     try:
                         vk.messages.send(
                             user_id=user_id,
-                            message="Я нашёл подходящие темы. Выберите нужную:",
-                            keyboard=build_keyword_keyboard(found),
+                            message=f"По теме «{matched_topic}»:\n\n{answer_text}",
+                            keyboard=build_questions_keyboard(),
                             random_id=get_random_id(),
                         )
                     except Exception:
@@ -191,7 +196,7 @@ def main():
                             user_id=obj.user_id,
                             peer_id=obj.peer_id,
                             event_data=json.dumps(
-                                {"type": "show_snackbar", "text": "Обрабатываю..."}
+                                {"type": "show_snackbar", "text": "Обрабатываю…"}
                             ),
                         )
                     except Exception:
@@ -202,30 +207,16 @@ def main():
 
                     if payload.get("type") == "keyword":
                         keyword = payload["value"]
-                        answers = KEYWORDS.get(keyword, [])
-                        if not answers:
-                            continue
-                        try:
-                            vk.messages.send(
-                                user_id=user_id,
-                                message=f"По теме «{keyword}»:",
-                                keyboard=build_answers_keyboard(keyword, answers),
-                                random_id=get_random_id(),
-                            )
-                        except Exception:
-                            traceback.print_exc()
+                        answer_text = get_bank_answer(keyword)
 
-                    elif payload.get("type") == "answer":
-                        keyword = payload["keyword"]
-                        index = payload["index"]
-                        try:
-                            answer_text = KEYWORDS[keyword][index]
-                        except (KeyError, IndexError):
+                        if answer_text is None:
                             continue
+
                         try:
                             vk.messages.send(
                                 user_id=user_id,
-                                message=answer_text,
+                                message=f"По теме «{keyword}»:\n\n{answer_text}",
+                                keyboard=build_questions_keyboard(),
                                 random_id=get_random_id(),
                             )
                         except Exception:
