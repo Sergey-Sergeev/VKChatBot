@@ -1,6 +1,6 @@
 import os
 
-FILE_API_SETTINGS_NAME = 'api_settings.txt'
+FILE_API_SETTINGS_NAME = '..\\Settings\\api_settings.txt'
 
 def load_token_and_id():
     """return token and id from api settings file."""

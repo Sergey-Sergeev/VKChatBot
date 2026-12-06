@@ -2,6 +2,8 @@ import vk_api
 import api_settings
 from vk_api.bot_longpoll import VkBotLongPoll, VkBotEventType
 from vk_api.keyboard import VkKeyboard, VkKeyboardColor
+from exelDataTable import *
+
 
 KEYWORDS = {
     "привет": "Привет! Чем могу помочь?",
