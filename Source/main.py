@@ -1,5 +1,8 @@
+import json
+import time
+import traceback
+
 import vk_api
-import api_settings
 from vk_api.bot_longpoll import VkBotLongPoll, VkBotEventType
 from vk_api.keyboard import VkKeyboard, VkKeyboardColor
 from exelDataTable import *
@@ -34,7 +37,6 @@ def build_keyboard(options):
 
 
 def main():
-
     token, group_id = api_settings.load_token_and_id()
 
     if token is None or group_id is None:
@@ -44,9 +46,13 @@ def main():
     vk = vk_session.get_api()
     longpoll = VkBotLongPoll(vk_session, group_id)
 
-    print('Бот запущен. Ожидание сообщений...')
+    print("Бот запущен. Ожидание сообщений...")
 
-    for event in longpoll.listen():
+    greeted_users: set[int] = set()
+
+    while True:
+        try:
+            for event in longpoll.listen():
 
         if event.type == VkBotEventType.MESSAGE_NEW:
 
