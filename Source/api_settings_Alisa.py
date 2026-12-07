@@ -1,6 +1,6 @@
 import os
 
-FILE_API_SETTINGS_NAME = 'api_settings_Alisa.txt'
+FILE_API_SETTINGS_NAME = 'Settings\\api_settings_Alisa.txt'
 
 def load_api_key_and_folder():
     """return api_key and folder_id from Alisa api settings file."""

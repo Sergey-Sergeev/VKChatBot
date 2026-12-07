@@ -363,3 +363,4 @@ MigrationBackup/
 FodyWeavers.xsd
 /api_settings.txt
 Settings/
+Data/
