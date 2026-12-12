@@ -1,6 +1,6 @@
 import os
 
-FILE_API_SETTINGS_NAME = 'api_settings.txt'
+FILE_API_SETTINGS_NAME = 'Settings\\api_settings.txt'
 
 def load_token_and_id():
     """return token and id from api settings file."""
@@ -11,13 +11,13 @@ def load_token_and_id():
             group_id = f.readline().rstrip('\n')
 
         if token == '' or group_id == '':
-            print(f'Ошибка: в файле "{FILE_API_SETTINGS_NAME}" не прописаны токен и id в первых двух строках.')
+            print(f'Ошибка: в файле "{os.getcwd() + '\\' + FILE_API_SETTINGS_NAME}" не прописаны токен и id в первых двух строках.')
             return None, None
 
         return token, group_id
 
     except FileNotFoundError:
-        print(f'Ошибка: файл "{FILE_API_SETTINGS_NAME}" не найден.')
+        print(f'Ошибка: файл "{os.getcwd() + '\\' + FILE_API_SETTINGS_NAME}" не найден.')
         return None, None
     except Exception as e:
         print(f'Ошибка при чтении файла: {e}')
