@@ -1,26 +1,12 @@
 import re
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent
-
-
-def _resolve_settings_dir() -> Path:
-    """Ищет папку Settings в корне проекта (на уровень выше Source/)."""
-    candidates = [
-        BASE_DIR.parent / "Settings",    
-        BASE_DIR / "Settings",
-        BASE_DIR / "Source" / "Settings",
-    ]
-    for candidate in candidates:
-        if candidate.is_dir():
-            return candidate
-    return candidates[0]
-
-
-SETTINGS_DIR = _resolve_settings_dir()
-VK_SETTINGS_FILE = SETTINGS_DIR / "api_settings.txt"
-ALISA_SETTINGS_FILE = SETTINGS_DIR / "api_settings_Alisa.txt"
-PHONE_SETTINGS_FILE = SETTINGS_DIR / "specialist_phone_number.txt"
+from paths import (
+    SETTINGS_DIR,
+    VK_SETTINGS_FILE,
+    YANDEX_GPT_SETTINGS_FILE,
+    PHONE_SETTINGS_FILE,
+)
 
 
 # ==========================================================
@@ -79,7 +65,7 @@ def validate_phone_number(phone_raw: str) -> tuple[bool, str]:
     val = phone_raw.strip()
     if not val:
         return False, "Номер телефона не может быть пустым."
-    if " " in val or "-" in val or "(" in val or ")" in val or "+" in val:
+    if any(ch in val for ch in " -()+"):
         return False, "Введи номер без пробелов, плюсов и скобок (формат: 88005553535)."
     if not val.isdigit():
         return False, "Номер телефона должен содержать только цифры."
@@ -100,29 +86,28 @@ def _prompt_until_valid(prompt_text: str, validator):
         print(f"  [Ошибка] {result} Попробуй ещё раз.")
 
 
-def _parse_two_values_file(file_path: Path) -> tuple[str | None, str | None]:
+def _read_clean_entries(file_path: Path) -> list[tuple[str, str]]:
     """
-    Универсально читает файл из 2 значений (поддерживает и 'KEY=VALUE', и просто 2 строки).
+    Читает непустые строки файла и возвращает пары (метка_в_нижнем_регистре, значение).
+    Поддерживает форматы 'KEY=VALUE', 'KEY: VALUE' и просто строки со значениями.
     """
     if not file_path.exists():
-        return None, None
+        return []
 
-    lines = [
-        line.strip()
-        for line in file_path.read_text(encoding="utf-8").splitlines()
-        if line.strip() and not line.strip().startswith("#")
-    ]
-    if len(lines) < 2:
-        return None, None
-
-    def extract_val(line: str) -> str:
+    entries: list[tuple[str, str]] = []
+    for raw_line in file_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
         if "=" in line:
-            return line.split("=", 1)[1].strip()
-        if ":" in line and not line.startswith("vk1.a."):
-            return line.split(":", 1)[1].strip()
-        return line.strip()
-
-    return extract_val(lines[0]), extract_val(lines[1])
+            k, v = line.split("=", 1)
+            entries.append((k.strip().lower(), v.strip().strip("\"'")))
+        elif ":" in line and not line.startswith("vk1.a."):
+            k, v = line.split(":", 1)
+            entries.append((k.strip().lower(), v.strip().strip("\"'")))
+        else:
+            entries.append(("", line.strip("\"'")))
+    return entries
 
 
 # ==========================================================
@@ -131,23 +116,19 @@ def _parse_two_values_file(file_path: Path) -> tuple[str | None, str | None]:
 def load_or_create_vk_settings() -> tuple[str, int]:
     """Загружает токен и group_id VK, либо запрашивает их через консоль и сохраняет."""
     if VK_SETTINGS_FILE.exists():
-        # 1. Пробуем через существующий модуль api_settings.py
-        try:
-            import api_settings
-            token, group_id = api_settings.load_token_and_id()
-            if token and group_id:
-                ok_t, clean_t = validate_vk_token(str(token))
-                ok_g, clean_g = validate_vk_group_id(str(group_id))
-                if ok_t and ok_g:
-                    return clean_t, clean_g
-        except Exception:
-            pass
+        entries = _read_clean_entries(VK_SETTINGS_FILE)
+        token_candidate = None
+        group_candidate = None
 
-        # 2. Запасное чтение файла напрямую
-        raw_token, raw_group = _parse_two_values_file(VK_SETTINGS_FILE)
-        if raw_token and raw_group:
-            ok_t, clean_t = validate_vk_token(raw_token)
-            ok_g, clean_g = validate_vk_group_id(raw_group)
+        for _, val in entries:
+            if val.startswith("vk1.a."):
+                token_candidate = val
+            elif val.isdigit():
+                group_candidate = val
+
+        if token_candidate and group_candidate:
+            ok_t, clean_t = validate_vk_token(token_candidate)
+            ok_g, clean_g = validate_vk_group_id(group_candidate)
             if ok_t and ok_g:
                 return clean_t, clean_g
 
@@ -165,40 +146,44 @@ def load_or_create_vk_settings() -> tuple[str, int]:
     return token, group_id
 
 
-def load_or_create_alisa_settings() -> tuple[str, str]:
+def load_or_create_yandex_gpt_settings() -> tuple[str, str]:
     """Загружает api_key и folder_id YandexGPT, либо запрашивает их через консоль и сохраняет."""
-    if ALISA_SETTINGS_FILE.exists():
-        # 1. Пробуем через существующий модуль api_settings_Alisa.py
-        try:
-            import api_settings_Alisa
-            api_key, folder_id = api_settings_Alisa.load_api_key_and_folder()
-            if api_key and folder_id:
-                ok_k, clean_k = validate_yandex_api_key(str(api_key))
-                ok_f, clean_f = validate_yandex_folder_id(str(folder_id))
-                if ok_k and ok_f:
-                    return clean_k, clean_f
-        except Exception:
-            pass
+    if YANDEX_GPT_SETTINGS_FILE.exists():
+        entries = _read_clean_entries(YANDEX_GPT_SETTINGS_FILE)
+        key_candidate = None
+        folder_candidate = None
 
-        # 2. Запасное чтение файла напрямую
-        raw_key, raw_folder = _parse_two_values_file(ALISA_SETTINGS_FILE)
-        if raw_key and raw_folder:
-            ok_k, clean_k = validate_yandex_api_key(raw_key)
-            ok_f, clean_f = validate_yandex_folder_id(raw_folder)
+        for label, val in entries:
+            if "folder" in label:
+                folder_candidate = val
+            elif "key" in label or "api" in label or "token" in label:
+                key_candidate = val
+
+        # Если файл без меток (просто 2 строки) — определяем по формату или порядку
+        if (not key_candidate or not folder_candidate) and len(entries) >= 2:
+            vals = [v for _, v in entries[:2]]
+            if vals[0].startswith("b1g") and not vals[1].startswith("b1g"):
+                folder_candidate, key_candidate = vals[0], vals[1]
+            else:
+                key_candidate, folder_candidate = vals[0], vals[1]
+
+        if key_candidate and folder_candidate:
+            ok_k, clean_k = validate_yandex_api_key(key_candidate)
+            ok_f, clean_f = validate_yandex_folder_id(folder_candidate)
             if ok_k and ok_f:
                 return clean_k, clean_f
 
-        print(f"\n[Настройки] Файл {ALISA_SETTINGS_FILE.name} найден, но данные в нём некорректны.")
+        print(f"\n[Настройки] Файл {YANDEX_GPT_SETTINGS_FILE.name} найден, но данные в нём некорректны.")
     else:
-        print(f"\n[Настройки] Файл {ALISA_SETTINGS_FILE.name} не найден.")
+        print(f"\n[Настройки] Файл {YANDEX_GPT_SETTINGS_FILE.name} не найден.")
 
-    print("Введите данные для подключения к YandexGPT (Алиса):")
+    print("Введите данные для подключения к YandexGPT:")
     api_key = _prompt_until_valid("  YandexGPT API Key: ", validate_yandex_api_key)
     folder_id = _prompt_until_valid("  Yandex Cloud Folder ID: ", validate_yandex_folder_id)
 
     SETTINGS_DIR.mkdir(parents=True, exist_ok=True)
-    ALISA_SETTINGS_FILE.write_text(f"{api_key}\n{folder_id}\n", encoding="utf-8")
-    print(f"[Настройки] Сохранено в {ALISA_SETTINGS_FILE}\n")
+    YANDEX_GPT_SETTINGS_FILE.write_text(f"{api_key}\n{folder_id}\n", encoding="utf-8")
+    print(f"[Настройки] Сохранено в {YANDEX_GPT_SETTINGS_FILE}\n")
     return api_key, folder_id
 
 
@@ -226,18 +211,3 @@ def load_or_create_specialist_phone() -> str:
     PHONE_SETTINGS_FILE.write_text(f"{phone}\n", encoding="utf-8")
     print(f"[Настройки] Телефон сохранён в {PHONE_SETTINGS_FILE}\n")
     return phone
-
-
-# ==========================================================
-# ЛОКАЛЬНЫЙ ТЕСТ МОДУЛЯ
-# ==========================================================
-if __name__ == "__main__":
-    print(f"Папка настроек: {SETTINGS_DIR}\n")
-    vk_token, vk_group = load_or_create_vk_settings()
-    alisa_key, alisa_folder = load_or_create_alisa_settings()
-    spec_phone = load_or_create_specialist_phone()
-
-    print("=== Итого загружено ===")
-    print(f"VK Group ID:         {vk_group} (токен: {vk_token[:10]}...)")
-    print(f"Yandex Folder ID:    {alisa_folder} (ключ: {alisa_key[:8]}...)")
-    print(f"Телефон специалиста: {spec_phone}")

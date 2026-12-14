@@ -1,9 +1,9 @@
 import os
 
-FILE_API_SETTINGS_NAME = 'Settings\\api_settings_Alisa.txt'
+FILE_API_SETTINGS_NAME = 'Settings\\api_settings_YandexGPT.txt'
 
 def load_api_key_and_folder():
-    """return api_key and folder_id from Alisa api settings file."""
+    """return api_key and folder_id from YandexGPT api settings file."""
 
     try:
         # используем тот же подход, что и в api_settings.py

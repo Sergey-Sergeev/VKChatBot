@@ -1,5 +1,7 @@
+import json
 import re
 import traceback
+from collections import OrderedDict
 from urllib.parse import quote_plus
 from vk_api.keyboard import VkKeyboard, VkKeyboardColor
 from vk_api.utils import get_random_id
@@ -8,6 +10,7 @@ from vk_api.utils import get_random_id
 MAX_BUTTON_LABEL_LEN = 40
 MAX_INLINE_WITHOUT_PAGING = 6
 QUESTIONS_PER_PAGE = 5
+MAX_PENDING_FEEDBACK = 500
 
 FAQ_LIST_INTRO = (
     "Вот часто задаваемые вопросы по ТК РФ — выберите интересующий "
@@ -23,8 +26,6 @@ LONG_QUESTIONS_HINT = (
     "Полный текст длинных вопросов (номера совпадают с кнопками ниже):"
 )
 
-# Регулярное выражение для поиска ссылок на статьи ТК РФ (включая ч., п., абз.)
-# Не срабатывает повторно, если сразу после статьи уже стоит ссылка http/https
 TK_REF_PATTERN = re.compile(
     r"(?P<ref>"
     r"(?:(?:абз\.|п\.|пп\.|ч\.)\s*\d+(?:\.\d+)?(?:\s*,\s*\d+(?:\.\d+)?)*\s*)*"
@@ -39,12 +40,13 @@ TK_REF_PATTERN = re.compile(
 # Хранилище текущего списка вопросов по каждому пользователю
 _USER_SESSIONS: dict[int, dict] = {}
 
+# Хранилище ответов, ожидающих оценки полезности (ограничено последними 500 записями)
+_PENDING_FEEDBACK: OrderedDict[int, dict] = OrderedDict()
+_FEEDBACK_COUNTER = 0
+
 
 def has_tk_reference(text: str) -> bool:
-    """
-    Проверяет, есть ли в ответе из Excel упоминание статьи/нормы ТК РФ
-    или уже готовая веб-ссылка (чтобы не тратить лишний запрос к ИИ).
-    """
+    """Проверяет, есть ли в ответе упоминание статьи ТК РФ или готовая ссылка."""
     if not text:
         return False
     lowered = text.lower()
@@ -56,10 +58,7 @@ def has_tk_reference(text: str) -> bool:
 
 
 def add_consultant_links(text: str) -> str:
-    """
-    Находит в тексте упоминания статей ТК РФ и добавляет рядом
-    кликабельную ссылку на поиск КонсультантПлюс.
-    """
+    """Находит упоминания статей ТК РФ и подставляет рядом ссылку на поиск КонсультантПлюс."""
     if not text:
         return text
 
@@ -90,6 +89,93 @@ def format_specialist_note(phone_number: str | None) -> str:
     )
 
 
+def _register_feedback_item(feedback_meta: dict, message_text: str) -> int:
+    """Сохраняет метаданные ответа для последующей оценки и возвращает его ID."""
+    global _FEEDBACK_COUNTER
+    _FEEDBACK_COUNTER += 1
+    fid = _FEEDBACK_COUNTER
+
+    _PENDING_FEEDBACK[fid] = {
+        "user_question": feedback_meta.get("user_question", ""),
+        "title": feedback_meta.get("title", ""),
+        "answer": feedback_meta.get("answer", ""),
+        "source": feedback_meta.get("source", ""),
+        "message_text": message_text,
+        "rated": False,
+    }
+
+    while len(_PENDING_FEEDBACK) > MAX_PENDING_FEEDBACK:
+        _PENDING_FEEDBACK.popitem(last=False)
+
+    return fid
+
+
+def build_rating_keyboard(feedback_id: int) -> str:
+    """Собирает inline-клавиатуру из двух кнопок оценки в один ряд."""
+    keyboard = VkKeyboard(inline=True)
+    keyboard.add_callback_button(
+        label="👍 Полезно",
+        color=VkKeyboardColor.POSITIVE,
+        payload={"type": "rate", "fid": feedback_id, "val": "up"},
+    )
+    keyboard.add_callback_button(
+        label="👎 Не помогло",
+        color=VkKeyboardColor.NEGATIVE,
+        payload={"type": "rate", "fid": feedback_id, "val": "down"},
+    )
+    return keyboard.get_keyboard()
+
+
+def claim_feedback_item(feedback_id: int) -> tuple[str, dict | None]:
+    """
+    Проверяет статус оценки по ID.
+    Возвращает ("ok", entry), ("already_rated", None) или ("expired", None).
+    """
+    entry = _PENDING_FEEDBACK.get(feedback_id)
+    if entry is None:
+        return "expired", None
+    if entry.get("rated"):
+        return "already_rated", None
+    entry["rated"] = True
+    return "ok", entry
+
+
+def update_rated_message(
+    vk,
+    peer_id: int,
+    conversation_message_id: int | None,
+    original_text: str,
+    is_helpful: bool,
+    specialist_phone: str | None = None,
+) -> None:
+    """
+    Редактирует оценённое сообщение: убирает кнопки оценки и дописывает благодарность.
+    При отрицательной оценке дополнительно указывает телефон специалиста (если его не было).
+    """
+    if not conversation_message_id:
+        return
+
+    if is_helpful:
+        suffix = "\n\n✅ Спасибо за оценку!"
+    else:
+        suffix = "\n\n📝 Спасибо за отзыв, мы учтём его!"
+        if specialist_phone and specialist_phone not in original_text:
+            suffix += (
+                "\nЕсли ответ не решил вашу задачу, вы можете уточнить вопрос "
+                f"или позвонить специалисту: {specialist_phone}"
+            )
+
+    try:
+        # Вызов messages.edit без параметра keyboard убирает inline-кнопки оценки
+        vk.messages.edit(
+            peer_id=peer_id,
+            conversation_message_id=conversation_message_id,
+            message=f"{original_text}{suffix}",
+        )
+    except Exception:
+        traceback.print_exc()
+
+
 def build_ordered_catalog(
     all_rows: list[dict],
     top_pairs: list[list[str]] | None = None,
@@ -97,9 +183,7 @@ def build_ordered_catalog(
 ) -> list[list[str]]:
     """
     Формирует единый список вопросов без дубликатов:
-    сначала идут вопросы из TOP-15 (в порядке релевантности),
-    а сразу за ними — все остальные вопросы из таблицы Excel.
-    Вопросы из exclude_questions исключаются.
+    сначала идут вопросы из топа, затем все остальные вопросы из Excel.
     """
     excluded = {q.strip().lower() for q in (exclude_questions or []) if q}
     seen: set[str] = set()
@@ -137,7 +221,7 @@ def save_user_top(
 
 
 def get_remaining_items(user_id: int) -> list[dict]:
-    """Возвращает оставшиеся (ещё не показанные) вопросы пользователя."""
+    """Возвращает оставшиеся вопросы пользователя."""
     session = _USER_SESSIONS.get(user_id)
     if not session:
         return []
@@ -154,10 +238,7 @@ def pick_question_from_session(
     user_id: int,
     item_id: int,
 ) -> tuple[str, str, list[dict]] | None:
-    """
-    Достаёт выбранный по кнопке вопрос и ответ, убирает его из списка оставшихся
-    и возвращает (вопрос, ответ, оставшиеся_вопросы).
-    """
+    """Достаёт выбранный вопрос и убирает его из оставшихся."""
     session = _USER_SESSIONS.get(user_id)
     if not session:
         return None
@@ -194,9 +275,8 @@ def build_questions_message_and_keyboard(
 ) -> tuple[str, str | None]:
     """
     Формирует сообщение перед кнопками и inline-клавиатуру:
-    - все кнопки пронумерованы (1., 2., 3. ...);
-    - в текст перед кнопками добавляются только вопросы, которые не влезают
-      в 40 символов кнопки, с тем же номером и поясняющей пометкой.
+    все кнопки пронумерованы; длинные вопросы (больше 40 символов)
+    выносятся полным текстом перед кнопками с тем же номером.
     """
     if not items:
         return intro_text, None
@@ -273,14 +353,21 @@ def send_qa_answer(
     question: str,
     answer: str,
     specialist_phone: str | None = None,
+    feedback_meta: dict | None = None,
 ) -> None:
     """
-    Отправляет вопрос, через пустую строку ответ со ссылками на КонсультантПлюс
-    и (при необходимости) телефон специалиста.
+    Отправляет вопрос, ответ со ссылками на КонсультантПлюс,
+    при необходимости телефон специалиста и кнопки оценки полезности.
     """
     linked_answer = add_consultant_links(answer)
     message = f"{question}\n\n{linked_answer}{format_specialist_note(specialist_phone)}"
-    send_text(vk, user_id, message)
+
+    keyboard = None
+    if feedback_meta is not None:
+        fid = _register_feedback_item(feedback_meta, message)
+        keyboard = build_rating_keyboard(fid)
+
+    send_text(vk, user_id, message, keyboard=keyboard)
 
 
 def send_direct_answer(
@@ -288,14 +375,21 @@ def send_direct_answer(
     user_id: int,
     answer: str,
     specialist_phone: str | None = None,
+    feedback_meta: dict | None = None,
 ) -> None:
     """
-    Отправляет свободный ответ со ссылками на КонсультантПлюс
-    + при необходимости телефон специалиста.
+    Отправляет свободный ответ со ссылками на КонсультантПлюс,
+    при необходимости телефон специалиста и кнопки оценки полезности.
     """
     linked_answer = add_consultant_links(answer)
     message = f"{linked_answer}{format_specialist_note(specialist_phone)}"
-    send_text(vk, user_id, message)
+
+    keyboard = None
+    if feedback_meta is not None:
+        fid = _register_feedback_item(feedback_meta, message)
+        keyboard = build_rating_keyboard(fid)
+
+    send_text(vk, user_id, message, keyboard=keyboard)
 
 
 def send_top_questions(
@@ -347,25 +441,26 @@ def update_top_questions_page(
     send_text(vk, user_id, message, keyboard=keyboard)
 
 
-def answer_callback_event(vk, event_id: str, user_id: int, peer_id: int) -> None:
-    """Подтверждает нажатие callback-кнопки в VK, чтобы убрать индикатор загрузки."""
-    try:
-        vk.messages.sendMessageEventAnswer(
-            event_id=event_id,
-            user_id=user_id,
-            peer_id=peer_id,
+def answer_callback_event(
+    vk,
+    event_id: str,
+    user_id: int,
+    peer_id: int,
+    snackbar_text: str | None = None,
+) -> None:
+    """Подтверждает нажатие callback-кнопки (при необходимости показывает всплывающее уведомление)."""
+    params = {
+        "event_id": event_id,
+        "user_id": user_id,
+        "peer_id": peer_id,
+    }
+    if snackbar_text:
+        params["event_data"] = json.dumps(
+            {"type": "show_snackbar", "text": snackbar_text[:90]},
+            ensure_ascii=False,
         )
+
+    try:
+        vk.messages.sendMessageEventAnswer(**params)
     except Exception:
         traceback.print_exc()
-
-
-# ==========================================================
-# ЛОКАЛЬНЫЙ ТЕСТ ГЕНЕРАЦИИ ССЫЛОК НА КОНСУЛЬТАНТПЛЮС
-# ==========================================================
-if __name__ == "__main__":
-    sample = (
-        "Срочный договор возможен по соглашению сторон (абз. 9 ч. 2 ст. 59 ТК РФ). "
-        "Оплата труда регулируется ст. 136 ТК РФ. "
-        "Уже оформленная ссылка: ст. 173 ТК РФ (https://www.consultant.ru/document/cons_doc_LAW_34683/)."
-    )
-    print(add_consultant_links(sample))

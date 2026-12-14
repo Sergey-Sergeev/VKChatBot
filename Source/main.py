@@ -1,8 +1,10 @@
+import threading
 import json
 import sys
 import time
 import traceback
 from pathlib import Path
+from error_logger import install_global_excepthook, log_error
 
 CURRENT_DIR = Path(__file__).resolve().parent
 SOURCE_DIR = CURRENT_DIR / "Source"
@@ -12,12 +14,13 @@ if SOURCE_DIR.is_dir() and str(SOURCE_DIR) not in sys.path:
 import vk_api
 from vk_api.bot_longpoll import VkBotLongPoll, VkBotEventType
 
+from paths import PROJECT_ROOT, is_frozen
 from settings_manager import (
-    load_or_create_alisa_settings,
+    load_or_create_yandex_gpt_settings,
     load_or_create_vk_settings,
     load_or_create_specialist_phone,
 )
-from Alisa_gpt import (
+from yandex_gpt import (
     route_user_message,
     evaluate_candidates,
     enrich_answer_with_tk_refs,
@@ -25,6 +28,7 @@ from Alisa_gpt import (
 )
 from excel_handler import load_questions
 from vector_search import sync_embeddings, find_top_matches
+from feedback_handler import save_feedback
 from vk_handler import (
     FAQ_LIST_INTRO,
     OTHER_QUESTIONS_INTRO,
@@ -33,6 +37,8 @@ from vk_handler import (
     save_user_top,
     get_remaining_items,
     pick_question_from_session,
+    claim_feedback_item,
+    update_rated_message,
     send_text,
     send_qa_answer,
     send_direct_answer,
@@ -45,7 +51,7 @@ from vk_handler import (
 # НАСТРОЙКИ БОТА
 # ==========================================================
 MATCH_THRESHOLD = 80  # минимальный процент смыслового совпадения
-TOP_LIMIT = 15
+TOP_LIMIT = 5         # оптимальный баланс точности и расхода токенов
 
 WELCOME_TRIGGERS = {
     "привет",
@@ -67,8 +73,13 @@ WELCOME_TEXT = (
     "Напишите свой вопрос своими словами или выберите подходящую тему из списка ниже."
 )
 
-# Кэш обогащённых ответов (чтобы не вызывать ИИ повторно для одной и той же строки Excel)
 _ENRICHED_CACHE: dict[str, dict] = {}
+
+
+def _pause_if_frozen() -> None:
+    """Не даёт окну .exe закрыться мгновенно, чтобы пользователь успел прочитать ошибку."""
+    if is_frozen():
+        input("\nНажмите Enter для выхода...")
 
 
 def _parse_payload(raw_payload) -> dict:
@@ -93,9 +104,8 @@ def _get_faq_answer_with_refs(
     user_query: str | None = None,
 ) -> dict:
     """
-    Возвращает ответ из Excel со ссылками на ТК РФ:
-    - если в Excel уже есть ссылка на ТК РФ или URL -> ИИ НЕ вызывается;
-    - иначе берёт из кэша или один раз дополняет через Алису и кэширует.
+    Возвращает ответ из Excel со ссылками на ТК РФ без лишних обращений к ИИ,
+    если ссылки уже присутствуют в таблице.
     """
     if has_tk_reference(base_answer):
         print("[Bot] Ссылка на ТК РФ уже есть в Excel — пропускаю лишний запрос к ИИ.")
@@ -119,10 +129,7 @@ def _send_faq_catalog(
     exclude_questions: list[str] | None = None,
     intro_text: str = FAQ_LIST_INTRO,
 ) -> None:
-    """
-    Собирает единый список (оставшийся TOP-15 + все остальные вопросы Excel),
-    сохраняет его в сессию пользователя и отправляет с кнопками.
-    """
+    """Собирает и отправляет объединённый каталог вопросов с кнопками."""
     catalog = build_ordered_catalog(
         all_rows=all_rows,
         top_pairs=top_pairs,
@@ -147,9 +154,7 @@ def _process_single_question(
     indexed_rows: list[dict],
     question_text: str,
 ) -> dict:
-    """
-    Обрабатывает один конкретный вопрос по ТК РФ через векторный поиск и Алису.
-    """
+    """Обрабатывает один конкретный вопрос по ТК РФ через векторный поиск и YandexGPT."""
     top_matches = find_top_matches(
         api_key, folder_id, question_text, indexed_rows, top_n=TOP_LIMIT
     )
@@ -160,7 +165,7 @@ def _process_single_question(
         if top_matches
         else None
     )
-    print(f"[Alisa] Оценка [индекс, процент]: {evaluation}")
+    print(f"[YandexGPT] Оценка [индекс, процент]: {evaluation}")
 
     if evaluation is not None:
         best_idx, confidence = evaluation
@@ -178,6 +183,8 @@ def _process_single_question(
             )
             return {
                 "from_faq": True,
+                "source": "FAQ (Excel)",
+                "user_question": question_text,
                 "title": best_question,
                 "answer": enriched["answer"],
                 "need_specialist": enriched["need_specialist"],
@@ -189,10 +196,12 @@ def _process_single_question(
             best_pair = top_matches.pop(best_idx)
             top_matches.insert(0, best_pair)
 
-    print(f"[Bot] Совпадение < {MATCH_THRESHOLD}% — отвечает ИИ со ссылками на ТК РФ.")
+    print(f"[Bot] Совпадение ниже {MATCH_THRESHOLD}% — отвечает ИИ со ссылками на ТК РФ.")
     fallback = generate_fallback_answer(api_key, folder_id, question_text)
     return {
         "from_faq": False,
+        "source": "ИИ (YandexGPT)",
+        "user_question": question_text,
         "title": question_text,
         "answer": fallback["answer"],
         "need_specialist": fallback["need_specialist"],
@@ -211,7 +220,7 @@ def handle_text_message(
     user_id: int,
     text: str,
 ) -> None:
-    """Обрабатывает входящий текстовый запрос студента (в том числе несколько вопросов сразу)."""
+    """Обрабатывает входящий текстовый запрос студента."""
     text_clean = text.strip()
     if not text_clean:
         send_text(vk, user_id, "Пожалуйста, напишите ваш вопрос текстом.")
@@ -224,7 +233,6 @@ def handle_text_message(
 
     print(f"\n[VK] Новое сообщение от {user_id}: {text_clean}")
 
-    # 1. Первичная проверка и разбиение на отдельные вопросы
     route = route_user_message(api_key, folder_id, text_clean)
     is_tk_question = route["is_tk_question"]
     need_specialist = route["need_specialist"]
@@ -248,7 +256,6 @@ def handle_text_message(
     )
     send_text(vk, user_id, wait_msg)
 
-    # 2. Обрабатываем каждый вопрос отдельно
     combined_top: list[list[str]] = []
     matched_questions: list[str] = []
     results: list[dict] = []
@@ -261,10 +268,15 @@ def handle_text_message(
         if res["matched_question"]:
             matched_questions.append(res["matched_question"])
 
-    # 3. Отправляем ответы (телефон специалиста добавляем один раз — к последнему ответу)
     for i, res in enumerate(results):
         is_last = i == len(results) - 1
         phone_to_send = specialist_phone if (is_last and need_specialist) else None
+        feedback_meta = {
+            "user_question": res["user_question"],
+            "title": res["title"],
+            "answer": res["answer"],
+            "source": res["source"],
+        }
 
         if res["from_faq"] or len(results) > 1:
             send_qa_answer(
@@ -273,6 +285,7 @@ def handle_text_message(
                 res["title"],
                 res["answer"],
                 specialist_phone=phone_to_send,
+                feedback_meta=feedback_meta,
             )
         else:
             send_direct_answer(
@@ -280,9 +293,9 @@ def handle_text_message(
                 user_id,
                 res["answer"],
                 specialist_phone=phone_to_send,
+                feedback_meta=feedback_meta,
             )
 
-    # 4. Один раз в конце прикрепляем оставшиеся вопросы из топа + все остальные вопросы базы
     _send_faq_catalog(
         vk,
         user_id,
@@ -300,7 +313,7 @@ def handle_callback_event(
     specialist_phone: str,
     event_obj,
 ) -> None:
-    """Обрабатывает нажатия на inline callback-кнопки."""
+    """Обрабатывает нажатия на inline callback-кнопки (FAQ, пагинация, оценка ответа)."""
     event_id = event_obj.get("event_id")
     user_id = event_obj.get("user_id")
     peer_id = event_obj.get("peer_id")
@@ -310,10 +323,55 @@ def handle_callback_event(
     if not event_id or user_id is None or peer_id is None:
         return
 
-    answer_callback_event(vk, event_id, user_id, peer_id)
-
     action_type = payload.get("type")
 
+    # 1. Оценка полезности ответа
+    if action_type == "rate":
+        fid = payload.get("fid")
+        val = payload.get("val")
+        if fid is None or val not in {"up", "down"}:
+            answer_callback_event(vk, event_id, user_id, peer_id)
+            return
+
+        status, entry = claim_feedback_item(int(fid))
+        if status == "expired":
+            answer_callback_event(
+                vk, event_id, user_id, peer_id, snackbar_text="Эта оценка уже устарела."
+            )
+            return
+        if status == "already_rated" or entry is None:
+            answer_callback_event(
+                vk, event_id, user_id, peer_id, snackbar_text="Вы уже оценили этот ответ."
+            )
+            return
+
+        is_helpful = val == "up"
+        save_feedback(
+            user_id=user_id,
+            user_question=entry["user_question"],
+            title=entry["title"],
+            bot_answer=entry["answer"],
+            source=entry["source"],
+            is_helpful=is_helpful,
+        )
+
+        snackbar = "Спасибо за оценку! 👍" if is_helpful else "Спасибо за отзыв, учтём!"
+        answer_callback_event(vk, event_id, user_id, peer_id, snackbar_text=snackbar)
+
+        update_rated_message(
+            vk=vk,
+            peer_id=peer_id,
+            conversation_message_id=cmid,
+            original_text=entry["message_text"],
+            is_helpful=is_helpful,
+            specialist_phone=specialist_phone,
+        )
+        return
+
+    # Для остальных кнопок подтверждаем нажатие сразу
+    answer_callback_event(vk, event_id, user_id, peer_id)
+
+    # 2. Выбор вопроса из каталога FAQ
     if action_type == "faq_pick":
         item_id = payload.get("id")
         if item_id is None:
@@ -341,6 +399,12 @@ def handle_callback_event(
             question,
             enriched["answer"],
             specialist_phone=phone_to_send,
+            feedback_meta={
+                "user_question": question,
+                "title": question,
+                "answer": enriched["answer"],
+                "source": "Кнопка FAQ",
+            },
         )
 
         if remaining:
@@ -352,16 +416,113 @@ def handle_callback_event(
                 page=0,
             )
 
+    # 3. Перелистывание страниц каталога
     elif action_type == "faq_page":
         page = int(payload.get("page", 0))
         update_top_questions_page(vk, user_id, peer_id, cmid, page)
 
 
+
+class _SwitchableStream:
+    """Обёртка над stdout/stderr, которая пропускает вывод только при включённых логах."""
+
+    def __init__(self, stream, controller: "ConsoleLogController") -> None:
+        self._stream = stream
+        self._controller = controller
+
+    def write(self, data: str) -> int:
+        return self._controller.write_log(self._stream, data)
+
+    def flush(self) -> None:
+        if not self._controller.is_muted():
+            self._stream.flush()
+
+    def __getattr__(self, name: str):
+        return getattr(self._stream, name)
+
+
+class ConsoleLogController:
+    """Управляет выводом логов в консоль во время работы бота."""
+
+    def __init__(self) -> None:
+        self._orig_stdout = sys.stdout
+        self._orig_stderr = sys.stderr
+        self._enabled = False
+        self._active = False
+        self._lock = threading.Lock()
+
+    def start_silent_mode(self) -> None:
+        """Включает перехват логов (изначально логи выключены)."""
+        self._enabled = False
+        self._active = True
+        if self._orig_stdout is not None:
+            sys.stdout = _SwitchableStream(self._orig_stdout, self)
+        if self._orig_stderr is not None:
+            sys.stderr = _SwitchableStream(self._orig_stderr, self)
+
+    def restore(self) -> None:
+        """Возвращает стандартные потоки вывода при завершении программы."""
+        self._active = False
+        sys.stdout = self._orig_stdout
+        sys.stderr = self._orig_stderr
+
+    def set_logging(self, enabled: bool) -> None:
+        self._enabled = enabled
+
+    def is_muted(self) -> bool:
+        return self._active and not self._enabled
+
+    def system_print(self, text: str) -> None:
+        """Всегда печатает системное сообщение в консоль, даже при выключенных логах."""
+        if self._orig_stdout is None:
+            return
+        with self._lock:
+            self._orig_stdout.write(text + "\n")
+            self._orig_stdout.flush()
+
+    def write_log(self, stream, data: str) -> int:
+        if self.is_muted():
+            return len(data)
+        with self._lock:
+            stream.write(data)
+            stream.flush()
+        return len(data)
+
+
+def _console_command_listener(log_controller: ConsoleLogController) -> None:
+    """Фоновый поток для приёма команд /logon и /logoff в консоли."""
+    while True:
+        try:
+            line = sys.stdin.readline()
+        except (EOFError, OSError):
+            break
+
+        if not line:
+            break
+
+        cmd = line.strip().lower()
+        if not cmd:
+            continue
+
+        if cmd == "/logon":
+            log_controller.set_logging(True)
+            log_controller.system_print("[Система] Логи ВКЛЮЧЕНЫ. Для отключения введите /logoff")
+        elif cmd == "/logoff":
+            log_controller.set_logging(False)
+            log_controller.system_print("[Система] Логи ВЫКЛЮЧЕНЫ. Для включения введите /logon")
+        else:
+            log_controller.system_print("[Система] Неизвестная команда. Доступно: /logon, /logoff")
+
+
+
 def main() -> None:
-    print("=== Запуск VK-бота по трудовому законодательству ===\n")
+    install_global_excepthook()
+
+    print("=== Запуск VK-бота по трудовому законодательству ===")
+    print(f"Рабочая папка проекта: {PROJECT_ROOT}\n")
 
     print("[1/4] Проверка настроек YandexGPT...")
-    api_key, folder_id = load_or_create_alisa_settings()
+    api_key, folder_id = load_or_create_yandex_gpt_settings()
     print("[1/4] YandexGPT готов к работе.")
 
     print("[2/4] Проверка настроек VK и подключение к API...")
@@ -370,9 +531,11 @@ def main() -> None:
         vk_session = vk_api.VkApi(token=token, api_version="5.131")
         vk = vk_session.get_api()
         longpoll = VkBotLongPoll(vk_session, group_id)
-    except Exception:
+    except Exception as exc:
+        log_error("Ошибка инициализации VK API", exc)
         print("ОШИБКА инициализации VK API (проверь токен и ID сообщества):")
         traceback.print_exc()
+        _pause_if_frozen()
         return
     print("[2/4] VK-бот подключён.")
 
@@ -380,15 +543,19 @@ def main() -> None:
     specialist_phone = load_or_create_specialist_phone()
     print(f"[3/4] Телефон специалиста загружен: {specialist_phone}")
 
-    print("[4/4] Загрузка Excel и синхронизация векторного индекса...")
+    print("[4/4] Поиск/загрузка Excel и синхронизация векторного индекса...")
     try:
         all_rows = load_questions()
     except FileNotFoundError as exc:
+        log_error("Не найден файл таблицы questions.xlsx", exc)
         print(f"ОШИБКА: {exc}")
+        _pause_if_frozen()
         return
-    except Exception:
+    except Exception as exc:
+        log_error("Ошибка чтения Excel-таблицы", exc)
         print("ОШИБКА при чтении Excel:")
         traceback.print_exc()
+        _pause_if_frozen()
         return
 
     indexed_rows = sync_embeddings(api_key, folder_id, all_rows)
@@ -401,43 +568,67 @@ def main() -> None:
         print("ВНИМАНИЕ: векторный индекс пуст!")
 
     print("=== Бот запущен и ожидает сообщения в VK ===")
+    print("Логирование по умолчанию ВЫКЛЮЧЕНО (критические ошибки пишутся в Data/errors.log).")
+    print("Команды в консоли: /logon — включить логи, /logoff — выключить логи.\n")
 
-    while True:
-        try:
-            for event in longpoll.listen():
-                if event.type == VkBotEventType.MESSAGE_NEW:
-                    message = event.obj.message
-                    user_id = message.get("from_id")
-                    text = message.get("text", "")
-                    if user_id is None or user_id < 0:
-                        continue
-                    handle_text_message(
-                        vk,
-                        api_key,
-                        folder_id,
-                        all_rows,
-                        indexed_rows,
-                        specialist_phone,
-                        user_id,
-                        text,
-                    )
+    log_controller = ConsoleLogController()
+    log_controller.start_silent_mode()
 
-                elif event.type == VkBotEventType.MESSAGE_EVENT:
-                    handle_callback_event(
-                        vk,
-                        api_key,
-                        folder_id,
-                        specialist_phone,
-                        event.obj,
-                    )
+    cmd_thread = threading.Thread(
+        target=_console_command_listener,
+        args=(log_controller,),
+        daemon=True,
+    )
+    cmd_thread.start()
 
-        except KeyboardInterrupt:
-            print("\nБот остановлен пользователем.")
-            break
-        except Exception:
-            print("[VK] Потеряно соединение LongPoll, переподключение через 3 сек...")
-            traceback.print_exc()
-            time.sleep(3)
+    try:
+        while True:
+            try:
+                for event in longpoll.listen():
+                    if event.type == VkBotEventType.MESSAGE_NEW:
+                        message = event.obj.message
+                        user_id = message.get("from_id")
+                        text = message.get("text", "")
+                        if user_id is None or user_id < 0:
+                            continue
+                        try:
+                            handle_text_message(
+                                vk,
+                                api_key,
+                                folder_id,
+                                all_rows,
+                                indexed_rows,
+                                specialist_phone,
+                                user_id,
+                                text,
+                            )
+                        except Exception as exc:
+                            log_error(f"Сбой обработки сообщения от {user_id}", exc)
+                            traceback.print_exc()
+
+                    elif event.type == VkBotEventType.MESSAGE_EVENT:
+                        try:
+                            handle_callback_event(
+                                vk,
+                                api_key,
+                                folder_id,
+                                specialist_phone,
+                                event.obj,
+                            )
+                        except Exception as exc:
+                            log_error("Сбой обработки callback-кнопки", exc)
+                            traceback.print_exc()
+
+            except KeyboardInterrupt:
+                log_controller.system_print("\nБот остановлен пользователем.")
+                break
+            except Exception as exc:
+                log_error("Сбой соединения VK LongPoll (переподключение через 3 сек)", exc)
+                print("[VK] Потеряно соединение LongPoll, переподключение через 3 сек...")
+                traceback.print_exc()
+                time.sleep(3)
+    finally:
+        log_controller.restore()
 
 
 if __name__ == "__main__":

@@ -10,23 +10,9 @@ DOC_MODEL = "text-search-doc/latest"
 QUERY_MODEL = "text-search-query/latest"
 REQUEST_TIMEOUT = 30
 
-BASE_DIR = Path(__file__).resolve().parent
+from paths import EMBEDDINGS_PATH
 
-
-def _resolve_embeddings_path() -> Path:
-    """Хранит кэш векторов рядом с questions.xlsx в папке Data/."""
-    candidates = [
-        BASE_DIR.parent / "Data",
-        BASE_DIR / "Data",
-        BASE_DIR / "Source" / "Data",
-    ]
-    for folder in candidates:
-        if folder.is_dir():
-            return folder / "embeddings.json"
-    return candidates[0] / "embeddings.json"
-
-
-DEFAULT_CACHE_PATH = _resolve_embeddings_path()
+DEFAULT_CACHE_PATH = EMBEDDINGS_PATH
 
 
 def _make_row_text(question: str, answer: str) -> str:
@@ -227,7 +213,7 @@ def find_top_matches(
 ) -> list[list[str]]:
     """
     Возвращает двумерный массив TOP-15 вида [[вопрос, ответ], ...]
-    для передачи в Alisa_gpt.evaluate_candidates().
+    для передачи в yandex_gpt.evaluate_candidates().
     """
     ranked = rank_questions(api_key, folder_id, user_question, indexed_rows, top_n=top_n)
     return [[item["question"], item["answer"]] for item in ranked]
@@ -237,10 +223,10 @@ def find_top_matches(
 # ЛОКАЛЬНЫЙ ТЕСТ ВЕКТОРНОГО ПОИСКА (НА РАЗГОВОРНЫХ ЗАПРОСАХ)
 # ==========================================================
 if __name__ == "__main__":
-    from settings_manager import load_or_create_alisa_settings
+    from settings_manager import load_or_create_yandex_gpt_settings
     from excel_handler import load_questions
 
-    api_key, folder_id = load_or_create_alisa_settings()
+    api_key, folder_id = load_or_create_yandex_gpt_settings()
     rows = load_questions()
 
     print("=== 1. Синхронизация векторов с Excel ===")

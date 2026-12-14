@@ -46,10 +46,10 @@ def _call_yandex_gpt(
         data = response.json()
         return data["result"]["alternatives"][0]["message"]["text"].strip()
     except requests.RequestException as exc:
-        print(f"[Alisa_gpt] Ошибка сети/API YandexGPT: {exc}")
+        print(f"[YandexGPT] Ошибка сети/API YandexGPT: {exc}")
         return None
     except (KeyError, IndexError, ValueError) as exc:
-        print(f"[Alisa_gpt] Неожиданный формат ответа YandexGPT: {exc}")
+        print(f"[YandexGPT] Неожиданный формат ответа YandexGPT: {exc}")
         return None
 
 
@@ -244,11 +244,11 @@ def evaluate_candidates(
             score_val = int(numbers[1])
 
     if idx_val is None or score_val is None:
-        print(f"[Alisa_gpt] Не удалось распарсить оценку совпадения: {raw_response}")
+        print(f"[YandexGPT] Не удалось распарсить оценку совпадения: {raw_response}")
         return None
 
     if idx_val < 0 or idx_val >= len(candidates):
-        print(f"[Alisa_gpt] Некорректный индекс {idx_val} для списка длины {len(candidates)}")
+        print(f"[YandexGPT] Некорректный индекс {idx_val} для списка длины {len(candidates)}")
         return None
 
     score_val = max(0, min(100, score_val))
